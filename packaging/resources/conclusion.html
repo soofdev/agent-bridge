@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8">
+<style>
+  body { font: 13px -apple-system, "Helvetica Neue", sans-serif; color: #1d1d1f; margin: 0; }
+  h2 { font-size: 15px; margin: 0 0 8px; }
+  p { margin: 0 0 10px; line-height: 1.45; }
+  code { background: #f2f2f7; padding: 1px 4px; border-radius: 3px; font-size: 12px; }
+  ol { margin: 0 0 10px; padding-left: 18px; }
+  li { margin-bottom: 6px; line-height: 1.4; }
+  .sub { color: #6e6e73; font-size: 12px; }
+</style>
+</head>
+<body>
+<h2>Installed</h2>
+
+<p><b>One step left — authorize yourself:</b></p>
+<ol>
+  <li>Open Telegram and send your bot any message.
+      It replies with your user ID.</li>
+  <li>In Terminal, run:<br>
+      <code>agent-bridge config TELEGRAM_ALLOWED_USER_IDS=&lt;your id&gt;</code><br>
+      <code>agent-bridge restart</code></li>
+</ol>
+<p class="sub">The installer can't skip this — your Telegram ID only exists once
+you've messaged the bot, and an unattended shell should never be left open to
+everyone.</p>
+
+<p><b>Managing it:</b> <code>agent-bridge status</code> ·
+<code>logs -f</code> · <code>stop</code> · <code>restart</code> ·
+<code>config</code></p>
+
+<p><b>To uninstall:</b> run <code>Uninstall agent-bridge.command</code> from the
+disk image.</p>
+</body>
+</html>
