@@ -17,7 +17,8 @@ personal remote-control bot), but it means **the allowlist is the only gate.**
 
 - Never run it with an empty `TELEGRAM_ALLOWED_USER_IDS` (empty = bootstrap
   mode: the bot only tells you your id and runs nothing).
-- Don't put the bot in a group chat.
+- The bot only works in a private chat. Added to a group, it refuses and
+  leaves — a group would show Claude's output and files to every member.
 - Keep the bot token secret; anyone with it can impersonate the bot.
 
 ## Install
@@ -73,7 +74,7 @@ Restarting the daemon never kills an in-flight Claude turn
 |---|---|
 | `/help` | Help, host + current model |
 | `/new` | Fresh session (old one stays reachable via `/sessions`) |
-| `/stop` `/cancel` | Abort the running turn |
+| `/stop` `/cancel` | Abort the running turn and every process it started |
 | `/status` | Dashboard: units, detached sub-agents, watches, heartbeat — with stop/log buttons |
 | `/model` | Model picker (persists across restarts) |
 | `/context` | Context-window usage bar for the current session |
@@ -102,6 +103,36 @@ The bridge polls `watches.db` and re-invokes Claude with an
 default but **still fire** flagged as expired, so nothing is silently dropped.
 Files/images Claude wants to send you are tagged `[[send:/path]]` in its reply
 and uploaded to the chat.
+
+## Safety nets
+
+- **Timeout** — a turn is aborted after `CLAUDE_TIMEOUT_MIN` minutes (default
+  120; `0` disables). Like `/stop`, this kills the turn's whole process group,
+  including detached jobs it launched *in that turn*. Jobs from earlier turns
+  are untouched.
+- **No blind re-runs** — if Claude dies partway through a turn after running
+  tools, the bridge tells you and stops. It only retries by itself when nothing
+  ran (e.g. a stale session id).
+- **Audit log** — every prompt that reaches Claude (yours, wake-ups,
+  heartbeats) and how the turn ended is appended to
+  `~/.agent-bridge/log/audit.log` as JSON lines, owner-only. The commands
+  Claude ran are in its own transcripts under `~/.claude/projects/`.
+- **Tokens** — `/reconnect` stores the new OAuth token only in the instance
+  `.env` (0600), with a single owner-only `.env.bak`. It is no longer exported
+  from `~/.bashrc`/`~/.zshrc`, so on a host where `/reconnect` removes
+  `~/.claude/.credentials.json` (Linux), an interactive `claude` in your own
+  terminal needs its own `claude /login` afterwards.
+
+## Tests
+
+```bash
+python3 -m unittest
+```
+
+Stdlib `unittest`, no dependencies, about four seconds. The suite runs the real
+daemon code against a fake `claude` (`tests/fake_claude.py`) with Telegram
+stubbed out, in a throwaway `$HOME` and instance dir — it never touches
+`~/.agent-bridge` or `~/.claude`.
 
 ## Building the installer
 
@@ -134,6 +165,7 @@ The installer puts the binary in `/usr/local/agent-bridge` with shims at
 | `~/.agent-bridge/workspace/` | Claude's cwd; incoming media in `workspace/inbox/` |
 | `~/.agent-bridge/watches.db` | Watches + heartbeats (SQLite) |
 | `~/.agent-bridge/log/bridge.log` | Daemon log (macOS; Linux uses journald) |
+| `~/.agent-bridge/log/audit.log` | Prompts sent to Claude + turn outcomes (chmod 600) |
 | `~/.agent-bridge/.sessions.json` `.sessions_history.json` `.model` | Session state, model choice |
 | `~/Library/LaunchAgents/com.agent-bridge.plist` | macOS service |
 | `~/.config/systemd/user/agent-bridge.service` | Linux service |

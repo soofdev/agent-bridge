@@ -1,5 +1,6 @@
 # Secrets — the instance .env holds the bot token and OAuth token
 .env
+*.bak
 *.bak.*
 
 # Runtime state (lives in ~/.agent-bridge, but never commit a stray copy)
