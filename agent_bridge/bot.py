@@ -15,6 +15,7 @@ import random
 import re
 import select
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -39,6 +40,7 @@ os.environ["VA_INSTANCE_DIR"] = INSTANCE_DIR
 
 
 from agent_bridge.envfile import load_env_file as _load_env_file
+from agent_bridge.envfile import write_private as _write_private
 
 
 _load_env_file(os.path.join(INSTANCE_DIR, ".env"))
@@ -58,7 +60,7 @@ WORK_DIR = os.path.abspath(
     )
 )
 INBOX_DIR = os.path.join(WORK_DIR, "inbox")
-TIMEOUT_MIN = int(os.environ.get("CLAUDE_TIMEOUT_MIN", "0") or 0)
+TIMEOUT_MIN = int(os.environ.get("CLAUDE_TIMEOUT_MIN") or 120)  # 0 = no timeout
 TG_QUIET = os.environ.get("TG_QUIET", "1") != "0"
 SHOW_COST = os.environ.get("SHOW_COST", "0") == "1"
 STATUS_UNIT_PREFIXES = [
@@ -74,12 +76,14 @@ SESSIONS_FILE = os.path.join(INSTANCE_DIR, ".sessions.json")
 HISTORY_FILE = os.path.join(INSTANCE_DIR, ".sessions_history.json")
 MODEL_FILE = os.path.join(INSTANCE_DIR, ".model")
 DB_PATH = os.path.join(INSTANCE_DIR, "watches.db")
+AUDIT_LOG = os.path.join(INSTANCE_DIR, "log", "audit.log")
 
 MODELS = [
-    ("claude-opus-5", "Opus 5 — most capable"),
+    ("claude-opus-5-5", "Opus 5.5 — most capable"),
     ("claude-fable-5-1", "Fable 5.1"),
-    ("claude-sonnet-5", "Sonnet 5 — fast & strong"),
-    ("claude-haiku-4-5-20251001", "Haiku 4.5 — fastest & cheapest"),
+    ("claude-sonnet-5-5", "Sonnet 5.5 — fast & strong"),
+    ("claude-haiku-5-5", "Haiku 5.5 — fastest & cheapest"),
+    ("claude-opus-5", "Opus 5 — previous generation"),
 ]
 HAIKU = "claude-haiku-4-5-20251001"
 
@@ -212,6 +216,27 @@ def archive_session(chat_key, sid):
         h.insert(0, sid)
         del h[5:]
         _save_json(HISTORY_FILE, session_history)
+
+
+AUDIT_LOCK = threading.Lock()
+
+
+def audit(event, chat_id, **fields):
+    """Append one JSON line to the owner-only audit log: every prompt that
+    reaches Claude and how the turn ended. Never raises."""
+    rec = {
+        "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "event": event,
+        "chat_id": chat_id,
+        **fields,
+    }
+    try:
+        with AUDIT_LOCK:
+            fd = os.open(AUDIT_LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        log.exception("audit write failed")
 
 
 # ---------------------------------------------------------------------------
@@ -756,8 +781,40 @@ HIT_LIMIT_RE = re.compile(r"^you.?ve hit your\b", re.I)
 AUTH_ERR_RE = re.compile(r"401|unauthorized|expired|authenticate|oauth.*(revoked|invalid)", re.I)
 
 
+def _kill_turn(proc, sig=signal.SIGTERM):
+    """Signal the turn's whole process group. claude runs in its own session
+    (start_new_session), so the group is claude plus everything it spawned
+    this turn — killing only claude would leave its commands running."""
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError):
+        # Already gone. macOS reports EPERM, not ESRCH, for a group whose
+        # members have all exited but aren't reaped yet.
+        pass
+    except Exception:
+        log.exception("could not signal process group %s", proc.pid)
+
+
+def _remember_session(chat_id, new_sid):
+    chat_key = str(chat_id)
+    with STATE_LOCK:
+        old = sessions.get(chat_key)
+        sessions[chat_key] = new_sid
+        _save_json(SESSIONS_FILE, sessions)
+    if old and old != new_sid:
+        # --resume silently failed and forked a fresh session; keep the old
+        # id reachable via /sessions.
+        log.warning("chat %s: session forked %s -> %s", chat_id, old, new_sid)
+        archive_session(chat_key, old)
+
+
 def run_turn(chat_id, prompt, stop_ev, runner, allow_auth_retry=True,
              allow_session_retry=True):
+    """Run one claude turn and deliver its reply. Returns the outcome for the
+    audit log: ok / stopped / timeout / crashed / usage_limit / auth_error /
+    error."""
     chat_key = str(chat_id)
     args = [
         CLAUDE_BIN, "-p", prompt,
@@ -790,18 +847,27 @@ def run_turn(chat_id, prompt, stop_ev, runner, allow_auth_retry=True,
 
     sink = StreamSink(chat_id)
     result_ev = None
+    acted = False      # a tool ran — the turn may have changed things
+    aborted = False
+    seen_sid = None
     started = time.time()
     timeout_s = TIMEOUT_MIN * 60 if TIMEOUT_MIN else None
 
     try:
         while True:
             if stop_ev.is_set():
-                proc.terminate()
-                return
+                aborted = True
+                _kill_turn(proc)
+                return "stopped"
             if timeout_s and time.time() - started > timeout_s:
-                proc.terminate()
-                send_text(chat_id, f"⏱️ Timed out after {TIMEOUT_MIN} min. Turn aborted.")
-                return
+                aborted = True
+                _kill_turn(proc)
+                send_text(
+                    chat_id,
+                    f"⏱️ Timed out after {TIMEOUT_MIN} min. Turn aborted, along with "
+                    "anything it was still running. (`CLAUDE_TIMEOUT_MIN` sets the limit.)",
+                )
+                return "timeout"
             ready, _, _ = select.select([proc.stdout], [], [], 1.0)
             if not ready:
                 if proc.poll() is not None:
@@ -818,6 +884,7 @@ def run_turn(chat_id, prompt, stop_ev, runner, allow_auth_retry=True,
             except Exception:
                 continue
             etype = ev.get("type")
+            seen_sid = ev.get("session_id") or seen_sid
             if etype == "stream_event":
                 inner = ev.get("event") or {}
                 delta = inner.get("delta") or {}
@@ -825,12 +892,14 @@ def run_turn(chat_id, prompt, stop_ev, runner, allow_auth_retry=True,
                     sink.text(delta.get("text", ""))
                 cb = inner.get("content_block") or {}
                 if inner.get("type") == "content_block_start" and cb.get("type") == "tool_use":
+                    acted = True
                     sink.tool(cb.get("name", "?"), cb.get("input"))
             elif etype == "assistant":
                 for block in ((ev.get("message") or {}).get("content") or []):
                     if not isinstance(block, dict):
                         continue
                     if block.get("type") == "tool_use":
+                        acted = True
                         sink.tool(block.get("name", "?"), block.get("input"))
             elif etype == "result":
                 result_ev = ev
@@ -843,15 +912,37 @@ def run_turn(chat_id, prompt, stop_ev, runner, allow_auth_retry=True,
         try:
             proc.wait(timeout=15)
         except Exception:
-            proc.kill()
+            # An aborted turn takes its whole group down; a finished one must
+            # leave the detached jobs it launched alive.
+            if aborted:
+                _kill_turn(proc, signal.SIGKILL)
+            else:
+                proc.kill()
         runner.proc = None
 
     if stop_ev.is_set():
-        return
+        return "stopped"
 
     # --- No terminal event: the process died on us -------------------------
     if result_ev is None:
+        if acted:
+            # It died mid-work. Re-running the prompt could repeat commands
+            # that already ran — never do that automatically. Keep the session
+            # so the transcript of what happened stays reachable.
+            log.warning("chat %s: claude exited %s mid-turn; not re-running",
+                        chat_id, proc.returncode)
+            if seen_sid:
+                _remember_session(chat_id, seen_sid)
+            send_text(
+                chat_id,
+                f"⚠️ Claude exited (code {proc.returncode}) partway through, after "
+                "it had already run tools. I did NOT re-run your request — ask me "
+                "what state things are in before trying again.",
+            )
+            return "crashed"
         if sid and allow_session_retry:
+            # Nothing ran (typically a stale --resume id), so a retry in a
+            # fresh session can't repeat anything.
             log.warning("chat %s: no result event, dropping session %s and retrying", chat_id, sid)
             archive_session(chat_key, sid)
             with STATE_LOCK:
@@ -860,20 +951,12 @@ def run_turn(chat_id, prompt, stop_ev, runner, allow_auth_retry=True,
             return run_turn(chat_id, prompt, stop_ev, runner,
                             allow_auth_retry=allow_auth_retry, allow_session_retry=False)
         send_text(chat_id, f"⚠️ Claude exited (code {proc.returncode}) without a result.")
-        return
+        return "crashed"
 
     # --- Persist the session id -------------------------------------------
     new_sid = result_ev.get("session_id")
     if new_sid:
-        with STATE_LOCK:
-            old = sessions.get(chat_key)
-            sessions[chat_key] = new_sid
-            _save_json(SESSIONS_FILE, sessions)
-        if old and old != new_sid:
-            # --resume silently failed and forked a fresh session; keep the old
-            # id reachable via /sessions.
-            log.warning("chat %s: session forked %s -> %s", chat_id, old, new_sid)
-            archive_session(chat_key, old)
+        _remember_session(chat_id, new_sid)
 
     text = result_ev.get("result")
     if not isinstance(text, str):
@@ -902,9 +985,9 @@ def run_turn(chat_id, prompt, stop_ev, runner, allow_auth_retry=True,
                 f"⏳ Hit the usage limit. I'll automatically resume around "
                 f"{datetime.fromtimestamp(fire_at).strftime('%H:%M')}.",
             )
-            return
+            return "usage_limit"
         send_text(chat_id, f"⏳ Hit the usage limit:\n{text}")
-        return
+        return "usage_limit"
 
     # --- Auth failure: refresh once, then offer Reconnect -------------------
     if is_error and AUTH_ERR_RE.search(low):
@@ -925,10 +1008,12 @@ def run_turn(chat_id, prompt, stop_ev, runner, allow_auth_retry=True,
             f"🔒 Claude authentication failed:\n{text}",
             reply_markup={"inline_keyboard": [[{"text": "🔄 Reconnect", "callback_data": "rc"}]]},
         )
-        return
+        return "auth_error"
 
     # --- Non-zero exit with a session id: drop it and retry once ------------
-    if proc.returncode not in (0, None) and is_error and sid and allow_session_retry:
+    # Only if no tool ran — otherwise the retry could repeat what already happened.
+    if (proc.returncode not in (0, None) and is_error and sid and allow_session_retry
+            and not acted):
         log.warning("chat %s: exit %s with session %s — dropping and retrying",
                     chat_id, proc.returncode, sid)
         archive_session(chat_key, sid)
@@ -940,7 +1025,7 @@ def run_turn(chat_id, prompt, stop_ev, runner, allow_auth_retry=True,
 
     if is_error:
         send_text(chat_id, f"⚠️ {text or 'Claude returned an error.'}")
-        return
+        return "error"
 
     # --- Success -------------------------------------------------------------
     if TG_QUIET:
@@ -955,6 +1040,7 @@ def run_turn(chat_id, prompt, stop_ev, runner, allow_auth_retry=True,
             send_text(chat_id, "(empty reply)")
     if SHOW_COST and result_ev.get("total_cost_usd") is not None:
         send_text(chat_id, f"💸 ${result_ev['total_cost_usd']:.4f}")
+    return "ok"
 
 
 # ---------------------------------------------------------------------------
@@ -989,12 +1075,25 @@ class ChatRunner:
         threading.Thread(
             target=self._typing_loop, args=(typing_stop,), daemon=True
         ).start()
+        if text.startswith("[automated wake"):
+            source = "wake"
+        elif text.startswith("[heartbeat]"):
+            source = "heartbeat"
+        else:
+            source = "user"
+        started = time.time()
+        outcome = "exception"
+        audit("turn_start", self.chat_id, source=source, model=MODEL,
+              session=sessions.get(str(self.chat_id)), prompt=text)
         try:
-            run_turn(self.chat_id, text, self.stop_ev, self)
+            outcome = run_turn(self.chat_id, text, self.stop_ev, self)
         except Exception:
             log.exception("turn crashed for chat %s", self.chat_id)
             send_text(self.chat_id, "⚠️ Something went wrong running that turn.")
         finally:
+            audit("turn_end", self.chat_id, outcome=outcome,
+                  seconds=round(time.time() - started, 1),
+                  session=sessions.get(str(self.chat_id)))
             typing_stop.set()
             self._finish_turn()
 
@@ -1013,17 +1112,15 @@ class ChatRunner:
             self.submit(nxt[0], announce=False)
 
     def stop(self):
-        """Terminate the running turn. Returns True if something was running."""
+        """Terminate the running turn and everything it spawned. Returns True
+        if something was running."""
         with self.lock:
             was_busy = self.busy
             self.queue.clear()
         self.stop_ev.set()
         p = self.proc
-        if p and p.poll() is None:
-            try:
-                p.terminate()
-            except Exception:
-                pass
+        if p:
+            _kill_turn(p)
         return was_busy
 
 
@@ -1177,7 +1274,7 @@ def feed_auth_code(chat_id, code):
         send_text(chat_id, "⚠️ The new token failed verification. Not installed.")
         return True
     install_token(token)
-    send_text(chat_id, "✅ New token verified and installed everywhere. /restart to make sure everything picks it up.")
+    send_text(chat_id, "✅ New token verified and saved to the bridge's .env. /restart to make sure everything picks it up.")
     return True
 
 
@@ -1229,12 +1326,13 @@ def verify_token(token):
 
 
 def _backup(path):
+    """Keep ONE owner-only copy at <path>.bak — these files hold secrets, so
+    backups must not be world-readable or pile up."""
     if os.path.isfile(path):
         try:
             with open(path, "rb") as f:
                 data = f.read()
-            with open(f"{path}.bak.{int(time.time())}", "wb") as f:
-                f.write(data)
+            _write_private(f"{path}.bak", data)
         except Exception:
             log.exception("backup of %s failed", path)
 
@@ -1250,51 +1348,27 @@ def install_token(token):
                 os.remove(p)
             except OSError:
                 log.exception("could not remove %s", p)
-    # Rewrite every .env that reads it, plus ~/.bashrc.
-    env_files = {os.path.join(INSTANCE_DIR, ".env")}
-    for path in env_files:
-        if not os.path.isfile(path):
-            continue
-        _backup(path)
-        try:
-            with open(path, encoding="utf-8") as f:
-                lines = f.read().splitlines()
-            done = False
-            for i, ln in enumerate(lines):
-                if re.match(r"\s*#?\s*CLAUDE_CODE_OAUTH_TOKEN\s*=", ln):
-                    lines[i] = f"CLAUDE_CODE_OAUTH_TOKEN={token}"
-                    done = True
-                    break
-            if not done:
-                lines.append(f"CLAUDE_CODE_OAUTH_TOKEN={token}")
-            tmp = f"{path}.tmp.{os.getpid()}"
-            with open(tmp, "w", encoding="utf-8") as f:
-                f.write("\n".join(lines) + "\n")
-            os.replace(tmp, path)
-        except Exception:
-            log.exception("could not update %s", path)
-    rc_files = [os.path.expanduser("~/.bashrc")]
-    zshrc = os.path.expanduser("~/.zshrc")
-    if os.path.isfile(zshrc):
-        rc_files.append(zshrc)
-    for rc in rc_files:
-        try:
-            content = ""
-            if os.path.isfile(rc):
-                _backup(rc)
-                with open(rc, encoding="utf-8") as f:
-                    content = f.read()
-            line = f'export CLAUDE_CODE_OAUTH_TOKEN="{token}"'
-            if "CLAUDE_CODE_OAUTH_TOKEN" in content:
-                content = re.sub(
-                    r'^\s*export\s+CLAUDE_CODE_OAUTH_TOKEN=.*$', line, content, flags=re.M
-                )
-            else:
-                content += f"\n{line}\n"
-            with open(rc, "w", encoding="utf-8") as f:
-                f.write(content)
-        except Exception:
-            log.exception("could not update %s", rc)
+    # The instance .env is the only place the token is stored. It is NOT
+    # written to shell rc files: that would hand it to every shell and
+    # everything launched from one.
+    path = os.path.join(INSTANCE_DIR, ".env")
+    if not os.path.isfile(path):
+        return
+    _backup(path)
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        done = False
+        for i, ln in enumerate(lines):
+            if re.match(r"\s*#?\s*CLAUDE_CODE_OAUTH_TOKEN\s*=", ln):
+                lines[i] = f"CLAUDE_CODE_OAUTH_TOKEN={token}"
+                done = True
+                break
+        if not done:
+            lines.append(f"CLAUDE_CODE_OAUTH_TOKEN={token}")
+        _write_private(path, "\n".join(lines) + "\n")
+    except Exception:
+        log.exception("could not update %s", path)
 
 
 def disconnect(chat_id):
@@ -1643,6 +1717,9 @@ def handle_callback(cq):
     if uid not in ALLOWED or chat_id is None:
         tg("answerCallbackQuery", callback_query_id=cq_id, text="Not authorized.")
         return
+    if (msg.get("chat") or {}).get("type") != "private":
+        tg("answerCallbackQuery", callback_query_id=cq_id, text="Private chats only.")
+        return
     try:
         if data.startswith("m:"):
             idx = int(data[2:])
@@ -1710,6 +1787,16 @@ def handle_update(upd):
     uid = (msg.get("from") or {}).get("id")
     text = msg.get("text") or msg.get("caption") or ""
 
+    if msg["chat"].get("type") != "private":
+        # In a group, Claude's replies and uploaded files would go to every
+        # member. Refuse regardless of who is asking, and get out.
+        log.warning("refusing non-private chat %s (%s); leaving", chat_id,
+                    msg["chat"].get("type"))
+        tg("sendMessage", chat_id=chat_id,
+           text="This bot only works in a private chat. Leaving.")
+        tg("leaveChat", chat_id=chat_id)
+        return
+
     if not ALLOWED:
         # Bootstrap path: tell the user their id so they can allowlist it.
         send_text(
@@ -1768,6 +1855,7 @@ def main():
         )
         sys.exit(1)
     os.makedirs(INBOX_DIR, exist_ok=True)
+    os.makedirs(os.path.dirname(AUDIT_LOG), exist_ok=True)
     init_db()
     tg("setMyCommands", commands=[{"command": c, "description": d} for c, d in COMMANDS_META])
     log.info(

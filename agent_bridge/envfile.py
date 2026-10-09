@@ -40,6 +40,23 @@ def iter_entries(text):
             yield k, parse_value(v)
 
 
+def write_private(path, data):
+    """Atomically replace `path` with `data` (str or bytes), owner-only (0600)
+    from creation.
+
+    These files hold the bot token and the OAuth token — the temp file must
+    never exist with wider permissions, even briefly.
+    """
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    tmp = f"{path}.tmp.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.chmod(tmp, 0o600)  # in case a stale temp file already existed
+    os.replace(tmp, path)
+
+
 def load_env_file(path):
     """Parse KEY=VALUE lines into os.environ; never override what's already set."""
     if not os.path.isfile(path):
