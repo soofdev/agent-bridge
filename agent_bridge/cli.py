@@ -21,7 +21,7 @@ import re
 import subprocess
 import sys
 
-from agent_bridge.envfile import parse_value
+from agent_bridge.envfile import parse_value, write_private
 
 LABEL = "com.agent-bridge"
 # True when running from a PyInstaller bundle (the .pkg/.dmg install), where
@@ -44,7 +44,7 @@ CLAUDE_CODE_OAUTH_TOKEN=       # long-lived token, ~1yr (claude setup-token)
 #CLAUDE_BIN=~/.local/bin/claude
 #CLAUDE_MODEL=claude-opus-5
 #CLAUDE_WORK_DIR=~/.agent-bridge/workspace
-#CLAUDE_TIMEOUT_MIN=0          # 0 = no timeout
+#CLAUDE_TIMEOUT_MIN=120        # abort a turn after this long; 0 = no timeout
 #TG_QUIET=1                    # 0 = stream tool narration
 #SHOW_COST=0
 #VA_STATUS_UNIT_PREFIXES=      # (linux) unit prefixes shown in /status
@@ -289,11 +289,7 @@ def cmd_config(argv):
         else:
             lines.append(f"{key}={value}")
 
-    tmp = f"{env_path}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, env_path)
+    write_private(env_path, "\n".join(lines) + "\n")
     for k in updates:
         print(f"set {k}={_mask(k, updates[k])}")
     print("run `agent-bridge restart` to apply.")
