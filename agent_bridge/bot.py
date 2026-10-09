@@ -76,10 +76,11 @@ MODEL_FILE = os.path.join(INSTANCE_DIR, ".model")
 DB_PATH = os.path.join(INSTANCE_DIR, "watches.db")
 
 MODELS = [
-    ("claude-opus-5", "Opus 5 — most capable"),
+    ("claude-opus-5-5", "Opus 5.5 — most capable"),
     ("claude-fable-5-1", "Fable 5.1"),
-    ("claude-sonnet-5", "Sonnet 5 — fast & strong"),
-    ("claude-haiku-4-5-20251001", "Haiku 4.5 — fastest & cheapest"),
+    ("claude-sonnet-5-5", "Sonnet 5.5 — fast & strong"),
+    ("claude-haiku-5-5", "Haiku 5.5 — fastest & cheapest"),
+    ("claude-opus-5", "Opus 5 — previous generation"),
 ]
 HAIKU = "claude-haiku-4-5-20251001"
 
