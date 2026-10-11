@@ -41,8 +41,11 @@ TELEGRAM_BOT_TOKEN=            # from @BotFather
 TELEGRAM_ALLOWED_USER_IDS=     # comma-separated; message the bot to learn yours
 ASSISTANT_USER_NAME=           # the name Claude calls you in chat
 CLAUDE_CODE_OAUTH_TOKEN=       # long-lived token, ~1yr (claude setup-token)
+#AGENT_BACKEND=claude          # agent a chat starts on: claude or codex (/agent switches)
 #CLAUDE_BIN=~/.local/bin/claude
 #CLAUDE_MODEL=claude-opus-5
+#CODEX_BIN=codex
+#CODEX_MODEL=                  # empty = Codex's own configured default
 #CLAUDE_WORK_DIR=~/.agent-bridge/workspace
 #CLAUDE_TIMEOUT_MIN=120        # abort a turn after this long; 0 = no timeout
 #TG_QUIET=1                    # 0 = stream tool narration

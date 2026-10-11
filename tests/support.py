@@ -1,5 +1,5 @@
-"""Shared fixture: an isolated bridge with Telegram stubbed out and the
-`claude` CLI replaced by tests/fake_claude.py."""
+"""Shared fixture: an isolated bridge with Telegram stubbed out and the agent
+CLI replaced by tests/fake_claude.py (or tests/fake_codex.py)."""
 
 import json
 import logging
@@ -14,16 +14,24 @@ from unittest import mock
 
 from tests import ALLOWED_USER, HOME, INSTANCE, ROOT
 
-from agent_bridge import bot
+from agent_bridge import backends, bot
 
 CHAT = ALLOWED_USER  # a private chat's id is the user's id
 
-# CLAUDE_BIN has to be one executable path, so wrap the fake in a launcher.
-FAKE_BIN = os.path.join(ROOT, "claude")
-with open(FAKE_BIN, "w") as _f:
-    _f.write('#!/bin/sh\nexec "%s" "%s" "$@"\n' % (
-        sys.executable, os.path.join(os.path.dirname(__file__), "fake_claude.py")))
-os.chmod(FAKE_BIN, 0o700)
+
+
+def _launcher(name, script):
+    """The agent binary has to be one executable path, so wrap the fake."""
+    path = os.path.join(ROOT, name)
+    with open(path, "w") as f:
+        f.write('#!/bin/sh\nexec "%s" "%s" "$@"\n' % (
+            sys.executable, os.path.join(os.path.dirname(__file__), script)))
+    os.chmod(path, 0o700)
+    return path
+
+
+FAKE_BIN = _launcher("claude", "fake_claude.py")
+FAKE_CODEX_BIN = _launcher("codex", "fake_codex.py")
 
 
 def read(path):
@@ -38,6 +46,11 @@ class _ErrorCollector(logging.Handler):
 
     def emit(self, record):
         self.records.append(record)
+
+
+def _has_table(conn, name):
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
 
 
 def file_mode(path):
@@ -72,17 +85,25 @@ class BridgeTestCase(unittest.TestCase):
             return {"ok": True}
 
         self.scratch = tempfile.mkdtemp(dir=ROOT)
+        self.agent = bot.AGENTS["claude"]   # the agent CHAT starts on
+        self.codex = bot.AGENTS["codex"]
         for patcher in (
             mock.patch.object(bot, "tg", fake_tg),
-            mock.patch.object(bot, "CLAUDE_BIN", FAKE_BIN),
+            mock.patch.object(self.agent, "bin", FAKE_BIN),
+            mock.patch.object(self.codex, "bin", FAKE_CODEX_BIN),
+            mock.patch.object(self.codex, "model", ""),
             mock.patch.dict(os.environ, {"FAKE_DIR": self.scratch}),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-        bot.sessions.clear()
-        bot.session_history.clear()
+        for agent in bot.AGENTS.values():
+            agent.sessions.clear()
+            agent.history.clear()
+        bot.ACTIVE.clear()
         bot.RUNNERS.clear()
+        with bot.db() as conn:
+            conn.execute("DELETE FROM watches") if _has_table(conn, "watches") else None
         os.makedirs(bot.INBOX_DIR, exist_ok=True)
         bot.init_db()
         if os.path.exists(bot.AUDIT_LOG):
@@ -105,7 +126,7 @@ class BridgeTestCase(unittest.TestCase):
     def start_turn(self, mode, prompt="go", session=None):
         os.environ["FAKE_MODE"] = mode
         if session:
-            bot.sessions[str(CHAT)] = session
+            bot.agent_for(CHAT).sessions[str(CHAT)] = session
         runner = bot.get_runner(CHAT)
         runner.submit(prompt)
         return runner
@@ -150,5 +171,18 @@ class BridgeTestCase(unittest.TestCase):
             time.sleep(0.05)
         self.assertFalse(bot._pid_alive(pid), f"pid {pid} is still running")
 
+    def argv_log(self):
+        """The command line of every fake-agent invocation, in order."""
+        return [json.loads(line) for line in read(os.path.join(self.scratch, "argv")).splitlines()]
+
     def audit_records(self):
         return [json.loads(line) for line in read(bot.AUDIT_LOG).splitlines()]
+
+
+class CodexTestCase(BridgeTestCase):
+    """The same bridge, with CHAT switched to the Codex agent."""
+
+    def setUp(self):
+        super().setUp()
+        bot.ACTIVE[str(CHAT)] = "codex"
+        self.agent = self.codex

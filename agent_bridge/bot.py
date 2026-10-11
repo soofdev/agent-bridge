@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-bot.py — Telegram ⇄ Claude Code bridge.
+bot.py — Telegram ⇄ coding-agent bridge (Claude Code or OpenAI Codex).
 
-One Telegram message = one `claude -p` subprocess; continuity via --resume.
+One Telegram message = one agent CLI subprocess (`claude -p` / `codex exec`);
+continuity by resuming the session. The CLI specifics live in backends.py.
 Python 3 stdlib only. See README.md for setup.
 """
 
@@ -39,6 +40,7 @@ os.makedirs(INSTANCE_DIR, exist_ok=True)
 os.environ["VA_INSTANCE_DIR"] = INSTANCE_DIR
 
 
+from agent_bridge import backends
 from agent_bridge.envfile import load_env_file as _load_env_file
 from agent_bridge.envfile import write_private as _write_private
 
@@ -52,8 +54,9 @@ ALLOWED = {
     if x.strip().lstrip("-").isdigit()
 }
 USER_NAME = os.environ.get("ASSISTANT_USER_NAME", "the user")
-CLAUDE_BIN = os.path.expanduser(os.environ.get("CLAUDE_BIN", "claude"))
-DEFAULT_MODEL = os.environ.get("CLAUDE_MODEL", "claude-opus-5")
+# The agent a chat starts on; /agent, /claude and /codex switch it per chat.
+DEFAULT_BACKEND = backends.get(os.environ.get("AGENT_BACKEND")).name   # claude (default) | codex
+CLAUDE_BIN = os.path.expanduser(os.environ.get("CLAUDE_BIN", "claude"))  # login flow only
 WORK_DIR = os.path.abspath(
     os.path.expanduser(
         os.environ.get("CLAUDE_WORK_DIR", os.path.join(INSTANCE_DIR, "workspace"))
@@ -72,32 +75,11 @@ STATUS_UNIT_PREFIXES = [
 API = f"https://api.telegram.org/bot{TOKEN}"
 FILE_API = f"https://api.telegram.org/file/bot{TOKEN}"
 
-SESSIONS_FILE = os.path.join(INSTANCE_DIR, ".sessions.json")
-HISTORY_FILE = os.path.join(INSTANCE_DIR, ".sessions_history.json")
-MODEL_FILE = os.path.join(INSTANCE_DIR, ".model")
+ACTIVE_FILE = os.path.join(INSTANCE_DIR, ".agents.json")
 DB_PATH = os.path.join(INSTANCE_DIR, "watches.db")
 AUDIT_LOG = os.path.join(INSTANCE_DIR, "log", "audit.log")
 
-MODELS = [
-    ("claude-opus-5-5", "Opus 5.5 — most capable"),
-    ("claude-fable-5-1", "Fable 5.1"),
-    ("claude-sonnet-5-5", "Sonnet 5.5 — fast & strong"),
-    ("claude-haiku-5-5", "Haiku 5.5 — fastest & cheapest"),
-    ("claude-opus-5", "Opus 5 — previous generation"),
-]
-HAIKU = "claude-haiku-4-5-20251001"
-
-# Telegram commands can't contain hyphens; map to the real skill names.
-SKILLS = {
-    "code_review": "code-review",
-    "security_review": "security-review",
-    "simplify": "simplify",
-    "verify": "verify",
-    "run": "run",
-    "review": "review",
-    "schedule": "schedule",
-    "loop": "loop",
-}
+HAIKU = "claude-haiku-4-5-20251001"   # cheap model for Claude token probes
 
 ACKS = [
     "On it.",
@@ -119,19 +101,15 @@ HB_DEFAULT_MESSAGE = (
     "changed — then give details."
 )
 
-TG_SYSTEM = f"""You are chatting with {USER_NAME} on Telegram through a bridge that runs each of
-your turns as a one-shot `claude -p` process. Reply like a human coworker:
+def _system_prompt(backend):
+    return f"""You are chatting with {USER_NAME} on Telegram through a bridge that runs each of
+your turns as a one-shot `{backend.oneshot}` process. Reply like a human coworker:
 short, clear, conversational. Hard facts about this bridge — work WITH them:
 1. Only your FINAL message of a turn is delivered to Telegram; mid-turn text
 is dropped. Put everything {USER_NAME} needs in your last message.
 2. When your turn ends, your process EXITS and harness background tasks are
 KILLED. Foreground wait loops (sleep/until/while) only make you unresponsive.
-For any work >30s: launch it detached (`nohup ... > /path/log 2>&1 &`),
-capture the real worker pid ($!), then register a watch so the bridge wakes
-you when it's done:
-   va-watch pid <pid> "<what it is>"        -> wakes you when the pid exits
-   va-watch file <path> "<what it is>"      -> wakes you when the file appears
-   va-watch in <minutes> "<what to check>"  -> wakes you after a delay
+{backend.detach_help}
 3. NEVER promise to follow up, monitor, or report back without registering a
 watch in the same turn. An unwatched promise is never kept — nothing else
 re-invokes you.
@@ -175,47 +153,69 @@ def _save_json(path, obj):
     os.replace(tmp, path)
 
 
-sessions = _load_json(SESSIONS_FILE, {})          # str(chat_id) -> session_id
-session_history = _load_json(HISTORY_FILE, {})    # str(chat_id) -> [session_id,...]
+class Agent:
+    """One backend plus this instance's state for it: its binary, the chosen
+    model, and each chat's current session and recent-session history."""
 
-if os.path.isfile(MODEL_FILE):
-    try:
-        with open(MODEL_FILE, encoding="utf-8") as f:
-            MODEL = f.read().strip() or DEFAULT_MODEL
-    except Exception:
-        MODEL = DEFAULT_MODEL
-else:
-    MODEL = DEFAULT_MODEL
+    def __init__(self, backend):
+        self.backend = backend
+        self.name = backend.name
+        self.label = backend.label
+        self.bin = os.path.expanduser(os.environ.get(backend.bin_env) or backend.bin_default)
+        self.system_prompt = _system_prompt(backend)
+        # Session ids and model names mean nothing to another backend, so each
+        # keeps its own state files (Claude's keep the original names).
+        sfx = backend.state_suffix
+        self.sessions_file = os.path.join(INSTANCE_DIR, f".sessions{sfx}.json")
+        self.history_file = os.path.join(INSTANCE_DIR, f".sessions_history{sfx}.json")
+        self.model_file = os.path.join(INSTANCE_DIR, f".model{sfx}")
+        self.sessions = _load_json(self.sessions_file, {})   # str(chat_id) -> session_id
+        self.history = _load_json(self.history_file, {})     # str(chat_id) -> [session_id,...]
+        self.model = os.environ.get(backend.model_env) or backend.model_default
+        try:
+            with open(self.model_file, encoding="utf-8") as f:
+                self.model = f.read().strip() or self.model
+        except FileNotFoundError:
+            pass
+        except Exception:
+            log.exception("could not read %s", self.model_file)
+
+    def model_name(self):
+        """Model for display — a backend may run its own configured default."""
+        return self.model or "default"
+
+    def installed(self):
+        return shutil.which(self.bin) is not None
+
+
+AGENTS = {b.name: Agent(b) for b in backends.BACKENDS.values()}
+ACTIVE = _load_json(ACTIVE_FILE, {})   # str(chat_id) -> backend name; absent = DEFAULT_BACKEND
+
+
+def agent_for(chat_id):
+    """The agent this chat is currently talking to."""
+    return AGENTS.get(ACTIVE.get(str(chat_id))) or AGENTS[DEFAULT_BACKEND]
+
 
 RUNNERS = {}                   # chat_id -> ChatRunner
 LAST_WAKE = {}                 # chat_id -> ts of last fired watch (heartbeat skip)
 PENDING_AUTH = {}              # chat_id -> login flow state
 STATUS_UNITS = {}              # chat_id -> [unit names] (for status buttons)
-SESS_PICK = {}                 # chat_id -> [session ids] (for /sessions buttons)
+SESS_PICK = {}                 # chat_id -> (agent name, [session ids]) for /sessions buttons
 RESTART_REQUESTED = threading.Event()
 
 
-def save_sessions():
-    with STATE_LOCK:
-        _save_json(SESSIONS_FILE, sessions)
-
-
-def save_history():
-    with STATE_LOCK:
-        _save_json(HISTORY_FILE, session_history)
-
-
-def archive_session(chat_key, sid):
+def archive_session(agent, chat_key, sid):
     """Push a session id to the front of history, cap at 5."""
     if not sid:
         return
     with STATE_LOCK:
-        h = session_history.setdefault(chat_key, [])
+        h = agent.history.setdefault(chat_key, [])
         if sid in h:
             h.remove(sid)
         h.insert(0, sid)
         del h[5:]
-        _save_json(HISTORY_FILE, session_history)
+        _save_json(agent.history_file, agent.history)
 
 
 AUDIT_LOCK = threading.Lock()
@@ -223,7 +223,7 @@ AUDIT_LOCK = threading.Lock()
 
 def audit(event, chat_id, **fields):
     """Append one JSON line to the owner-only audit log: every prompt that
-    reaches Claude and how the turn ended. Never raises."""
+    reaches the agent and how the turn ended. Never raises."""
     rec = {
         "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
         "event": event,
@@ -460,8 +460,12 @@ def init_db():
                  fire_at REAL,
                  expires_at REAL,
                  status TEXT DEFAULT 'pending',
-                 fired_at REAL)"""
+                 fired_at REAL,
+                 agent TEXT)"""
         )
+        # Databases from before per-chat agent switching lack the column.
+        if "agent" not in [r[1] for r in conn.execute("PRAGMA table_info(watches)")]:
+            conn.execute("ALTER TABLE watches ADD COLUMN agent TEXT")
         conn.execute(
             """CREATE TABLE IF NOT EXISTS heartbeats(
                  chat_id INTEGER PRIMARY KEY,
@@ -475,14 +479,15 @@ def init_db():
         )
 
 
-def add_watch(chat_id, kind, target, note, fire_at=None, expire_hours=DEFAULT_WATCH_EXPIRE_H):
+def add_watch(chat_id, kind, target, note, fire_at=None,
+              expire_hours=DEFAULT_WATCH_EXPIRE_H, agent=None):
     now = time.time()
     with db() as conn:
         conn.execute(
             "INSERT INTO watches(chat_id, kind, target, note, created_at, fire_at,"
-            " expires_at, status) VALUES(?,?,?,?,?,?,?, 'pending')",
+            " expires_at, status, agent) VALUES(?,?,?,?,?,?,?, 'pending', ?)",
             (chat_id, kind, str(target), note, now, fire_at,
-             (fire_at or now) + expire_hours * 3600),
+             (fire_at or now) + expire_hours * 3600, agent),
         )
 
 
@@ -504,9 +509,9 @@ def watches_tick():
         with db() as conn:
             rows = conn.execute(
                 "SELECT id, chat_id, kind, target, note, created_at, fire_at,"
-                " expires_at FROM watches WHERE status='pending'"
+                " expires_at, agent FROM watches WHERE status='pending'"
             ).fetchall()
-        for wid, chat_id, kind, target, note, created_at, fire_at, expires_at in rows:
+        for wid, chat_id, kind, target, note, created_at, fire_at, expires_at, owner in rows:
             happened = None
             if kind == "pid":
                 if not _pid_alive(int(target)):
@@ -544,7 +549,9 @@ def watches_tick():
                 "launch it and register a new watch."
             )
             log.info("watch %s fired for chat %s: %s", wid, chat_id, note)
-            get_runner(chat_id).submit(prompt, announce=False)
+            # Wake the agent that set the watch, even if the chat has since
+            # switched to the other one — only it has the context.
+            get_runner(chat_id).submit(prompt, announce=False, agent=owner)
     except Exception:
         log.exception("watches_tick failed")
 
@@ -598,7 +605,7 @@ def heartbeats_tick():
             if disarm_at and now > disarm_at:
                 hb_disarm(chat_id, "💤 Heartbeat TTL reached — disarmed.")
                 continue
-            cur_sid = sessions.get(str(chat_id))
+            cur_sid = agent_for(chat_id).sessions.get(str(chat_id))
             if hb_sid and cur_sid and hb_sid != cur_sid:
                 # Bound session is gone — a heartbeat pointed at a dead session is noise.
                 hb_disarm(
@@ -622,101 +629,6 @@ def heartbeats_tick():
             runner.submit(message or HB_DEFAULT_MESSAGE, announce=False)
     except Exception:
         log.exception("heartbeats_tick failed")
-
-
-# ---------------------------------------------------------------------------
-# Claude session files (~/.claude/projects/**/<sid>.jsonl)
-# ---------------------------------------------------------------------------
-
-
-def find_session_file(sid):
-    """The cwd-escaping rule for project dirs is non-trivial — search instead."""
-    root = os.path.expanduser("~/.claude/projects")
-    if not os.path.isdir(root) or not sid:
-        return None
-    for d in os.listdir(root):
-        path = os.path.join(root, d, f"{sid}.jsonl")
-        if os.path.isfile(path):
-            return path
-    return None
-
-
-def _tail_lines(path, max_bytes=512 * 1024):
-    """Last max_bytes of a file, decoded, split into whole lines."""
-    size = os.path.getsize(path)
-    with open(path, "rb") as f:
-        if size > max_bytes:
-            f.seek(size - max_bytes)
-            f.readline()  # drop the partial line
-        return f.read().decode("utf-8", errors="replace").splitlines()
-
-
-def session_label(sid):
-    """'Aug 06 07:15 · last thing you said' — or None if the JSONL is gone."""
-    path = find_session_file(sid)
-    if not path:
-        return None
-    stamp, snippet = None, ""
-    try:
-        # Read the last 512KB: tool-result turns can bury the last real user
-        # message hundreds of KB deep.
-        for line in reversed(_tail_lines(path)):
-            try:
-                obj = json.loads(line)
-            except Exception:
-                continue
-            if obj.get("type") != "user":
-                continue
-            content = (obj.get("message") or {}).get("content")
-            text = ""
-            if isinstance(content, str):
-                text = content
-            elif isinstance(content, list):
-                text = " ".join(
-                    b.get("text", "") for b in content
-                    if isinstance(b, dict) and b.get("type") == "text"
-                )
-            text = text.strip()
-            if not text or text.startswith(("[automated wake", "[heartbeat]")):
-                continue
-            snippet = text
-            ts = obj.get("timestamp")
-            if ts:
-                try:
-                    stamp = datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone()
-                except Exception:
-                    stamp = None
-            break
-    except Exception:
-        log.exception("failed to label session %s", sid)
-    if stamp is None:
-        stamp = datetime.fromtimestamp(os.path.getmtime(path))
-    snippet = re.sub(r"\s+", " ", snippet)[:40] or "(no user message)"
-    return f"{stamp.strftime('%b %d %H:%M')} · {snippet}"
-
-
-def session_usage(sid):
-    """(last usage dict, message count) from the session JSONL."""
-    path = find_session_file(sid)
-    if not path:
-        return None, 0
-    usage, count = None, 0
-    with open(path, encoding="utf-8", errors="replace") as f:
-        for line in f:
-            try:
-                obj = json.loads(line)
-            except Exception:
-                continue
-            if obj.get("type") in ("user", "assistant"):
-                count += 1
-            u = (obj.get("message") or {}).get("usage")
-            if u:
-                usage = u
-    return usage, count
-
-
-def model_window(model):
-    return 1_000_000 if "[1m]" in model else 200_000
 
 
 # ---------------------------------------------------------------------------
@@ -797,56 +709,50 @@ def _kill_turn(proc, sig=signal.SIGTERM):
         log.exception("could not signal process group %s", proc.pid)
 
 
-def _remember_session(chat_id, new_sid):
+def _remember_session(agent, chat_id, new_sid):
     chat_key = str(chat_id)
     with STATE_LOCK:
-        old = sessions.get(chat_key)
-        sessions[chat_key] = new_sid
-        _save_json(SESSIONS_FILE, sessions)
+        old = agent.sessions.get(chat_key)
+        agent.sessions[chat_key] = new_sid
+        _save_json(agent.sessions_file, agent.sessions)
     if old and old != new_sid:
         # --resume silently failed and forked a fresh session; keep the old
         # id reachable via /sessions.
         log.warning("chat %s: session forked %s -> %s", chat_id, old, new_sid)
-        archive_session(chat_key, old)
+        archive_session(agent, chat_key, old)
 
 
-def run_turn(chat_id, prompt, stop_ev, runner, allow_auth_retry=True,
+def run_turn(agent, chat_id, prompt, stop_ev, runner, allow_auth_retry=True,
              allow_session_retry=True):
-    """Run one claude turn and deliver its reply. Returns the outcome for the
+    """Run one agent turn and deliver its reply. Returns the outcome for the
     audit log: ok / stopped / timeout / crashed / usage_limit / auth_error /
     error."""
     chat_key = str(chat_id)
-    args = [
-        CLAUDE_BIN, "-p", prompt,
-        "--model", MODEL,
-        "--output-format", "stream-json",
-        "--verbose",
-        "--include-partial-messages",
-        "--dangerously-skip-permissions",
-        "--append-system-prompt", TG_SYSTEM,
-    ]
     with STATE_LOCK:
-        sid = sessions.get(chat_key)
-    if sid:
-        args += ["--resume", sid]
+        sid = agent.sessions.get(chat_key)
+    args = agent.backend.command(agent.bin, prompt, agent.model, sid, agent.system_prompt)
 
-    claude_env = os.environ.copy()
-    claude_env["VA_BOT_TOKEN"] = TOKEN          # sub-agents can reply to the right bot
-    claude_env["VA_CHAT_ID"] = str(chat_id)     # va-watch learns its destination
-    claude_env["VA_INSTANCE_DIR"] = INSTANCE_DIR
+    agent_env = os.environ.copy()
+    agent_env["VA_BOT_TOKEN"] = TOKEN          # sub-agents can reply to the right bot
+    agent_env["VA_CHAT_ID"] = str(chat_id)     # va-watch learns its destination
+    agent_env["VA_AGENT"] = agent.name         # ...and which agent to wake
+    agent_env["VA_INSTANCE_DIR"] = INSTANCE_DIR
     # Make va-watch resolvable even if the install's bin dir isn't on PATH.
-    if not shutil.which("va-watch", path=claude_env.get("PATH")):
-        claude_env["PATH"] = BIN_DIR + os.pathsep + claude_env.get("PATH", "")
+    if not shutil.which("va-watch", path=agent_env.get("PATH")):
+        agent_env["PATH"] = BIN_DIR + os.pathsep + agent_env.get("PATH", "")
 
-    log.info("chat %s: starting turn (model=%s resume=%s)", chat_id, MODEL, sid or "-")
+    log.info("chat %s: starting %s turn (model=%s resume=%s)",
+             chat_id, agent.backend.name, agent.model_name(), sid or "-")
+    # stdin is closed: both CLIs read extra input from a piped stdin otherwise.
     proc = subprocess.Popen(
-        args, cwd=WORK_DIR, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        text=True, bufsize=1, start_new_session=True, env=claude_env,
+        args, cwd=WORK_DIR, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, text=True, bufsize=1, start_new_session=True,
+        env=agent_env,
     )
     runner.proc = proc
 
     sink = StreamSink(chat_id)
-    result_ev = None
+    parser = agent.backend.parser()
     acted = False      # a tool ran — the turn may have changed things
     aborted = False
     seen_sid = None
@@ -883,26 +789,18 @@ def run_turn(chat_id, prompt, stop_ev, runner, allow_auth_retry=True,
                 ev = json.loads(line)
             except Exception:
                 continue
-            etype = ev.get("type")
-            seen_sid = ev.get("session_id") or seen_sid
-            if etype == "stream_event":
-                inner = ev.get("event") or {}
-                delta = inner.get("delta") or {}
-                if delta.get("type") == "text_delta":
-                    sink.text(delta.get("text", ""))
-                cb = inner.get("content_block") or {}
-                if inner.get("type") == "content_block_start" and cb.get("type") == "tool_use":
+            finished = False
+            for kind, *data in parser.feed(ev):
+                if kind == "session":
+                    seen_sid = data[0]
+                elif kind == "text":
+                    sink.text(data[0])
+                elif kind == "tool":
                     acted = True
-                    sink.tool(cb.get("name", "?"), cb.get("input"))
-            elif etype == "assistant":
-                for block in ((ev.get("message") or {}).get("content") or []):
-                    if not isinstance(block, dict):
-                        continue
-                    if block.get("type") == "tool_use":
-                        acted = True
-                        sink.tool(block.get("name", "?"), block.get("input"))
-            elif etype == "result":
-                result_ev = ev
+                    sink.tool(*data)
+                elif kind == "done":
+                    finished = True
+            if finished:
                 break
     finally:
         try:
@@ -924,18 +822,19 @@ def run_turn(chat_id, prompt, stop_ev, runner, allow_auth_retry=True,
         return "stopped"
 
     # --- No terminal event: the process died on us -------------------------
-    if result_ev is None:
+    result = parser.result()
+    if result is None:
         if acted:
             # It died mid-work. Re-running the prompt could repeat commands
             # that already ran — never do that automatically. Keep the session
             # so the transcript of what happened stays reachable.
-            log.warning("chat %s: claude exited %s mid-turn; not re-running",
-                        chat_id, proc.returncode)
+            log.warning("chat %s: %s exited %s mid-turn; not re-running",
+                        chat_id, agent.backend.name, proc.returncode)
             if seen_sid:
-                _remember_session(chat_id, seen_sid)
+                _remember_session(agent, chat_id, seen_sid)
             send_text(
                 chat_id,
-                f"⚠️ Claude exited (code {proc.returncode}) partway through, after "
+                f"⚠️ {agent.label} exited (code {proc.returncode}) partway through, after "
                 "it had already run tools. I did NOT re-run your request — ask me "
                 "what state things are in before trying again.",
             )
@@ -944,24 +843,20 @@ def run_turn(chat_id, prompt, stop_ev, runner, allow_auth_retry=True,
             # Nothing ran (typically a stale --resume id), so a retry in a
             # fresh session can't repeat anything.
             log.warning("chat %s: no result event, dropping session %s and retrying", chat_id, sid)
-            archive_session(chat_key, sid)
+            archive_session(agent, chat_key, sid)
             with STATE_LOCK:
-                sessions.pop(chat_key, None)
-                _save_json(SESSIONS_FILE, sessions)
-            return run_turn(chat_id, prompt, stop_ev, runner,
+                agent.sessions.pop(chat_key, None)
+                _save_json(agent.sessions_file, agent.sessions)
+            return run_turn(agent, chat_id, prompt, stop_ev, runner,
                             allow_auth_retry=allow_auth_retry, allow_session_retry=False)
-        send_text(chat_id, f"⚠️ Claude exited (code {proc.returncode}) without a result.")
+        send_text(chat_id, f"⚠️ {agent.label} exited (code {proc.returncode}) without a result.")
         return "crashed"
 
     # --- Persist the session id -------------------------------------------
-    new_sid = result_ev.get("session_id")
-    if new_sid:
-        _remember_session(chat_id, new_sid)
+    if result.session_id:
+        _remember_session(agent, chat_id, result.session_id)
 
-    text = result_ev.get("result")
-    if not isinstance(text, str):
-        text = json.dumps(text) if text is not None else ""
-    is_error = bool(result_ev.get("is_error"))
+    text, is_error = result.text, result.is_error
     low = text.lower()
 
     # --- Usage/session limit (error, or delivered as a *normal* result) ----
@@ -979,7 +874,7 @@ def run_turn(chat_id, prompt, stop_ev, runner, allow_auth_retry=True,
             fire_at = reset.timestamp() + 300  # shortly after the reset
             add_watch(chat_id, "at", "",
                       "usage limit reset — check in and resume the interrupted work",
-                      fire_at=fire_at)
+                      fire_at=fire_at, agent=agent.name)
             send_text(
                 chat_id,
                 f"⏳ Hit the usage limit. I'll automatically resume around "
@@ -991,6 +886,9 @@ def run_turn(chat_id, prompt, stop_ev, runner, allow_auth_retry=True,
 
     # --- Auth failure: refresh once, then offer Reconnect -------------------
     if is_error and AUTH_ERR_RE.search(low):
+        if not agent.backend.supports_login:
+            send_text(chat_id, f"🔒 {agent.label} authentication failed:\n{text}\n\n{agent.backend.login_hint}")
+            return "auth_error"
         if allow_auth_retry:
             log.warning("chat %s: auth error, forcing a token refresh", chat_id)
             try:
@@ -1000,7 +898,7 @@ def run_turn(chat_id, prompt, stop_ev, runner, allow_auth_retry=True,
                 )
             except Exception:
                 log.exception("token refresh probe failed")
-            return run_turn(chat_id, prompt, stop_ev, runner,
+            return run_turn(agent, chat_id, prompt, stop_ev, runner,
                             allow_auth_retry=False,
                             allow_session_retry=allow_session_retry)
         send_text(
@@ -1012,22 +910,25 @@ def run_turn(chat_id, prompt, stop_ev, runner, allow_auth_retry=True,
 
     # --- Non-zero exit with a session id: drop it and retry once ------------
     # Only if no tool ran — otherwise the retry could repeat what already happened.
-    if (proc.returncode not in (0, None) and is_error and sid and allow_session_retry
-            and not acted):
+    if (agent.backend.retry_fresh_on_error and proc.returncode not in (0, None) and is_error
+            and sid and allow_session_retry and not acted):
         log.warning("chat %s: exit %s with session %s — dropping and retrying",
                     chat_id, proc.returncode, sid)
-        archive_session(chat_key, sid)
+        archive_session(agent, chat_key, sid)
         with STATE_LOCK:
-            sessions.pop(chat_key, None)
-            _save_json(SESSIONS_FILE, sessions)
-        return run_turn(chat_id, prompt, stop_ev, runner,
+            agent.sessions.pop(chat_key, None)
+            _save_json(agent.sessions_file, agent.sessions)
+        return run_turn(agent, chat_id, prompt, stop_ev, runner,
                         allow_auth_retry=allow_auth_retry, allow_session_retry=False)
 
     if is_error:
-        send_text(chat_id, f"⚠️ {text or 'Claude returned an error.'}")
+        send_text(chat_id, f"⚠️ {text or f'{agent.label} returned an error.'}")
         return "error"
 
     # --- Success -------------------------------------------------------------
+    if agent is not agent_for(chat_id) and text:
+        # A wake answered by the agent this chat has since switched away from.
+        text = f"**{agent.label}:** {text}"
     if TG_QUIET:
         deliver(chat_id, text or "(empty reply)")
     else:
@@ -1038,8 +939,8 @@ def run_turn(chat_id, prompt, stop_ev, runner, allow_auth_retry=True,
             deliver(chat_id, leftover)
         elif not sink.seen_tools and not text:
             send_text(chat_id, "(empty reply)")
-    if SHOW_COST and result_ev.get("total_cost_usd") is not None:
-        send_text(chat_id, f"💸 ${result_ev['total_cost_usd']:.4f}")
+    if SHOW_COST and result.cost is not None:
+        send_text(chat_id, f"💸 ${result.cost:.4f}")
     return "ok"
 
 
@@ -1057,19 +958,22 @@ class ChatRunner:
         self.proc = None
         self.stop_ev = threading.Event()
 
-    def submit(self, text, announce=True):
+    def submit(self, text, announce=True, agent=None):
+        """Queue a turn. `agent` pins it to a backend by name; by default it
+        runs on whichever agent the chat is on when the turn starts."""
         with self.lock:
             if self.busy:
-                self.queue.append((text, announce))
+                self.queue.append((text, announce, agent))
                 if announce:
                     send_text(self.chat_id, "Noted — I'll pick that up right after this.")
                 return
             self.busy = True
         if announce:
             send_text(self.chat_id, random.choice(ACKS))
-        threading.Thread(target=self._run, args=(text,), daemon=True).start()
+        threading.Thread(target=self._run, args=(text, agent), daemon=True).start()
 
-    def _run(self, text):
+    def _run(self, text, agent_name=None):
+        agent = AGENTS.get(agent_name) or agent_for(self.chat_id)
         self.stop_ev.clear()
         typing_stop = threading.Event()
         threading.Thread(
@@ -1083,17 +987,17 @@ class ChatRunner:
             source = "user"
         started = time.time()
         outcome = "exception"
-        audit("turn_start", self.chat_id, source=source, model=MODEL,
-              session=sessions.get(str(self.chat_id)), prompt=text)
+        audit("turn_start", self.chat_id, source=source, backend=agent.name, model=agent.model_name(),
+              session=agent.sessions.get(str(self.chat_id)), prompt=text)
         try:
-            outcome = run_turn(self.chat_id, text, self.stop_ev, self)
+            outcome = run_turn(agent, self.chat_id, text, self.stop_ev, self)
         except Exception:
             log.exception("turn crashed for chat %s", self.chat_id)
             send_text(self.chat_id, "⚠️ Something went wrong running that turn.")
         finally:
             audit("turn_end", self.chat_id, outcome=outcome,
                   seconds=round(time.time() - started, 1),
-                  session=sessions.get(str(self.chat_id)))
+                  session=agent.sessions.get(str(self.chat_id)))
             typing_stop.set()
             self._finish_turn()
 
@@ -1109,7 +1013,7 @@ class ChatRunner:
             if self.queue:
                 nxt = self.queue.pop(0)
         if nxt:
-            self.submit(nxt[0], announce=False)
+            self.submit(nxt[0], announce=False, agent=nxt[2])
 
     def stop(self):
         """Terminate the running turn and everything it spawned. Returns True
@@ -1394,7 +1298,8 @@ COMMANDS_META = [
     ("stop", "Stop the running turn"),
     ("cancel", "Stop the running turn"),
     ("status", "Dashboard: units, sub-agents, watches, heartbeats"),
-    ("model", "Pick the Claude model"),
+    ("agent", "Switch agent: " + " / ".join(a.label for a in AGENTS.values())),
+    ("model", "Pick the model"),
     ("context", "Context window usage"),
     ("sessions", "Switch between recent sessions"),
     ("summarize", "Summarize the conversation"),
@@ -1404,10 +1309,14 @@ COMMANDS_META = [
     ("hb_freq", "Set heartbeat interval"),
     ("hb_message", "View/set heartbeat prompt"),
     ("hb", "Heartbeat status"),
-    ("reconnect", "Re-auth Claude (OAuth)"),
-    ("disconnect", "Log Claude out"),
     ("restart", "Restart the bridge"),
-] + [(k, f"Run the {v} skill") for k, v in SKILLS.items()]
+]
+COMMANDS_META += [(a.name, f"Switch to {a.label}") for a in AGENTS.values()]
+COMMANDS_META += [("reconnect", "Re-auth Claude (OAuth)"), ("disconnect", "Log Claude out")]
+# Telegram command -> the agent whose skill it is.
+SKILL_OWNER = {cmd: a for a in AGENTS.values() for cmd in a.backend.skills}
+COMMANDS_META += [(cmd, f"Run the {a.backend.skills[cmd]} skill ({a.label})")
+                  for cmd, a in SKILL_OWNER.items()]
 
 
 def parse_duration(s):
@@ -1429,28 +1338,67 @@ def fmt_dur(secs):
 
 
 def cmd_help(chat_id):
+    agent = agent_for(chat_id)
+    skills = agent.backend.skills
+    others = [a.label for a in AGENTS.values() if a is not agent]
     send_text(
         chat_id,
-        f"🤖 Claude Code bridge on `{platform.node()}`\n"
-        f"Model: `{MODEL}`\n\n"
-        "Send me anything and Claude runs it on the box with full tool access. "
+        f"🤖 {agent.backend.product} bridge on `{platform.node()}`\n"
+        f"Model: `{agent.model_name()}`\n\n"
+        f"Send me anything and {agent.label} runs it on the box with full tool access. "
         "Photos/files land in the workspace inbox.\n\n"
+        f"/agent — switch to {' / '.join(others)}\n"
         "/new — fresh session · /stop — abort turn\n"
         "/status — dashboard · /model — pick model\n"
         "/context — window usage · /sessions — switch session\n"
         "/summarize — recap · /hb_arm 20m 8h — heartbeat\n"
-        "/reconnect — re-auth · /restart — restart bridge\n"
-        "Skills: " + " ".join(f"/{k}" for k in SKILLS),
+        + ("/reconnect — re-auth · " if agent.backend.supports_login else "")
+        + "/restart — restart bridge"
+        + ("\nSkills: " + " ".join(f"/{k}" for k in skills) if skills else ""),
     )
 
 
+def cmd_agent(chat_id):
+    current = agent_for(chat_id)
+    rows = [[{"text": f"{'✅ ' if a is current else ''}{a.label} · {a.model_name()}",
+              "callback_data": f"ag:{a.name}"}] for a in AGENTS.values()]
+    send_text(chat_id, "Which agent should answer here?", reply_markup={"inline_keyboard": rows})
+
+
+def switch_agent(chat_id, name):
+    """Point this chat at another agent. Each keeps its own conversation, so
+    switching back picks up where that agent left off. Returns True if the
+    chat is on `name` afterwards."""
+    agent = AGENTS[name]
+    if agent is agent_for(chat_id):
+        send_text(chat_id, f"Already talking to {agent.label}.")
+        return True
+    if not agent.installed():
+        send_text(chat_id, f"⚠️ {agent.label} isn't installed on this host "
+                           f"(no `{agent.bin}` on the PATH). Staying on "
+                           f"{agent_for(chat_id).label}.")
+        return False
+    with STATE_LOCK:
+        ACTIVE[str(chat_id)] = name
+        _save_json(ACTIVE_FILE, ACTIVE)
+    hb_disarm(chat_id, "💤 Heartbeat auto-disarmed (switched agent).")
+    resumed = ("continuing its earlier conversation here"
+               if agent.sessions.get(str(chat_id)) else "starting a fresh conversation")
+    note = " The turn already running finishes on the previous agent." \
+        if get_runner(chat_id).busy else ""
+    send_text(chat_id, f"🔀 Now talking to **{agent.label}** (`{agent.model_name()}`), "
+                       f"{resumed}.{note}")
+    return True
+
+
 def cmd_new(chat_id):
+    agent = agent_for(chat_id)
     chat_key = str(chat_id)
     with STATE_LOCK:
-        old = sessions.pop(chat_key, None)
-        _save_json(SESSIONS_FILE, sessions)
+        old = agent.sessions.pop(chat_key, None)
+        _save_json(agent.sessions_file, agent.sessions)
     if old:
-        archive_session(chat_key, old)
+        archive_session(agent, chat_key, old)
     hb_disarm(chat_id, "💤 Heartbeat auto-disarmed (new session).")
     send_text(chat_id, "🆕 Fresh session. What are we doing?")
 
@@ -1470,7 +1418,8 @@ def _run_out(args, timeout=15):
 
 
 def build_status(chat_id):
-    lines = [f"📊 *Status* — `{platform.node()}` · model `{MODEL}`", ""]
+    agent = agent_for(chat_id)
+    lines = [f"📊 *Status* — `{platform.node()}` · {agent.label} · model `{agent.model_name()}`", ""]
     units = []
     out = _run_out(["systemctl", "--user", "list-units", "--type=service",
                     "--state=running", "--no-legend", "--plain"])
@@ -1525,37 +1474,34 @@ def build_status(chat_id):
 
 
 def cmd_model(chat_id):
+    agent = agent_for(chat_id)
     rows = []
-    for i, (mid, label) in enumerate(MODELS):
-        mark = "✅ " if mid == MODEL else ""
-        rows.append([{"text": f"{mark}{label}", "callback_data": f"m:{i}"}])
-    send_text(chat_id, "Pick a model:", reply_markup={"inline_keyboard": rows})
+    for i, (mid, label) in enumerate(agent.backend.models()):
+        mark = "✅ " if mid == agent.model else ""
+        # The agent's name rides along so a stale button can't set one
+        # agent's model on the other.
+        rows.append([{"text": f"{mark}{label}", "callback_data": f"m:{agent.name}:{i}"}])
+    send_text(chat_id, f"Pick a model for {agent.label}:", reply_markup={"inline_keyboard": rows})
 
 
 def cmd_context(chat_id):
-    sid = sessions.get(str(chat_id))
+    agent = agent_for(chat_id)
+    sid = agent.sessions.get(str(chat_id))
     if not sid:
         send_text(chat_id, "No active session — nothing in context yet.")
         return
-    usage, count = session_usage(sid)
+    usage = agent.backend.session_usage(sid, agent.model)
     if not usage:
         send_text(chat_id, "Couldn't find usage data for this session.")
         return
-    used = (
-        usage.get("input_tokens", 0)
-        + usage.get("cache_creation_input_tokens", 0)
-        + usage.get("cache_read_input_tokens", 0)
-    )
-    window = model_window(MODEL)
+    used, window = usage["used"], usage["window"]
     pct = min(1.0, used / window)
     bar = "█" * round(pct * 20) + "░" * (20 - round(pct * 20))
     msg = (
         f"🧠 *Context* `{bar}` {pct * 100:.0f}%\n"
         f"{used:,} / {window:,} tokens\n"
-        f"  input: {usage.get('input_tokens', 0):,}\n"
-        f"  cache write: {usage.get('cache_creation_input_tokens', 0):,}\n"
-        f"  cache read: {usage.get('cache_read_input_tokens', 0):,}\n"
-        f"Messages: {count} · session `{sid[:8]}…`"
+        + "".join(f"  {name}: {n:,}\n" for name, n in usage["parts"])
+        + f"Messages: {usage['messages']} · session `{sid[:8]}…`"
     )
     if pct > 0.8:
         msg += "\n\n⚠️ Over 80% — consider /new or /summarize."
@@ -1563,14 +1509,15 @@ def cmd_context(chat_id):
 
 
 def cmd_sessions(chat_id):
+    agent = agent_for(chat_id)
     chat_key = str(chat_id)
-    cur = sessions.get(chat_key)
+    cur = agent.sessions.get(chat_key)
     with STATE_LOCK:
-        hist = list(session_history.get(chat_key, []))
+        hist = list(agent.history.get(chat_key, []))
     candidates = ([cur] if cur else []) + [s for s in hist if s != cur]
     rows, ids, pruned = [], [], False
     for sid in candidates:
-        label = session_label(sid)
+        label = agent.backend.session_label(sid)
         if label is None:  # JSONL gone — prune
             if sid in hist:
                 pruned = True
@@ -1583,32 +1530,32 @@ def cmd_sessions(chat_id):
             break
     if pruned:
         with STATE_LOCK:
-            session_history[chat_key] = hist
-            _save_json(HISTORY_FILE, session_history)
+            agent.history[chat_key] = hist
+            _save_json(agent.history_file, agent.history)
     if not rows:
         send_text(chat_id, "No sessions yet.")
         return
-    SESS_PICK[chat_id] = ids
-    send_text(chat_id, "Recent sessions:", reply_markup={"inline_keyboard": rows})
+    SESS_PICK[chat_id] = (agent.name, ids)
+    send_text(chat_id, f"Recent {agent.label} sessions:", reply_markup={"inline_keyboard": rows})
 
 
-def switch_session(chat_id, sid):
+def switch_session(agent, chat_id, sid):
     chat_key = str(chat_id)
     # Remove the chosen id from history FIRST, then archive the current one —
     # the other order can evict the very entry we're switching to at the cap.
     with STATE_LOCK:
-        h = session_history.setdefault(chat_key, [])
+        h = agent.history.setdefault(chat_key, [])
         if sid in h:
             h.remove(sid)
-        _save_json(HISTORY_FILE, session_history)
-        cur = sessions.get(chat_key)
+        _save_json(agent.history_file, agent.history)
+        cur = agent.sessions.get(chat_key)
     if cur and cur != sid:
-        archive_session(chat_key, cur)
+        archive_session(agent, chat_key, cur)
     with STATE_LOCK:
-        sessions[chat_key] = sid
-        _save_json(SESSIONS_FILE, sessions)
+        agent.sessions[chat_key] = sid
+        _save_json(agent.sessions_file, agent.sessions)
     hb_disarm(chat_id, "💤 Heartbeat auto-disarmed (switched session).")
-    send_text(chat_id, f"↩️ Switched to session `{sid[:8]}…` — {session_label(sid) or ''}")
+    send_text(chat_id, f"↩️ Switched to session `{sid[:8]}…` — {agent.backend.session_label(sid) or ''}")
 
 
 def cmd_hb_arm(chat_id, args):
@@ -1621,7 +1568,7 @@ def cmd_hb_arm(chat_id, args):
     freq = max(HB_MIN_FREQ, freq)
     now = time.time()
     hb_set(chat_id, armed=1, freq_s=freq, next_fire=now + freq,
-           disarm_at=now + ttl, fires=0, session_id=sessions.get(str(chat_id)) or "")
+           disarm_at=now + ttl, fires=0, session_id=agent_for(chat_id).sessions.get(str(chat_id)) or "")
     send_text(chat_id, f"💓 Heartbeat armed: every {fmt_dur(freq)} for {fmt_dur(ttl)}.")
 
 
@@ -1645,6 +1592,7 @@ def handle_command(chat_id, text):
     cmd = cmd[1:].split("@")[0].lower()
     args = args.strip()
     runner = get_runner(chat_id)
+    agent = agent_for(chat_id)
 
     if cmd in ("start", "help"):
         cmd_help(chat_id)
@@ -1654,6 +1602,12 @@ def handle_command(chat_id, text):
         send_text(chat_id, "Stopped. What's next?" if runner.stop() else "Nothing running.")
     elif cmd == "status":
         cmd_status(chat_id)
+    elif cmd == "agent":
+        cmd_agent(chat_id)
+    elif cmd in AGENTS:
+        # "/codex" switches; "/codex fix the build" switches and sends.
+        if switch_agent(chat_id, cmd) and args:
+            runner.submit(args)
     elif cmd == "model":
         cmd_model(chat_id)
     elif cmd == "context":
@@ -1689,6 +1643,9 @@ def handle_command(chat_id, text):
             send_text(chat_id, f"Current heartbeat prompt:\n\n{(row[2] if row else HB_DEFAULT_MESSAGE)}")
     elif cmd == "hb":
         cmd_hb_status(chat_id)
+    elif cmd in ("reconnect", "disconnect") and not agent.backend.supports_login:
+        send_text(chat_id, f"/{cmd} is for Claude's login — switch with /claude first. "
+                           f"{agent.backend.login_hint}")
     elif cmd == "reconnect":
         start_login(chat_id)
     elif cmd == "disconnect":
@@ -1696,8 +1653,11 @@ def handle_command(chat_id, text):
     elif cmd == "restart":
         send_text(chat_id, "♻️ Restarting…")
         RESTART_REQUESTED.set()
-    elif cmd in SKILLS:
-        runner.submit(f"/{SKILLS[cmd]} {args}".strip())
+    elif cmd in agent.backend.skills:
+        runner.submit(f"/{agent.backend.skills[cmd]} {args}".strip())
+    elif cmd in SKILL_OWNER:
+        owner = SKILL_OWNER[cmd]
+        send_text(chat_id, f"/{cmd} is a {owner.label} skill — switch with /{owner.name} first.")
     else:
         send_text(chat_id, f"Unknown command /{cmd}. Try /help.")
 
@@ -1708,7 +1668,6 @@ def handle_command(chat_id, text):
 
 
 def handle_callback(cq):
-    global MODEL
     cq_id = cq.get("id")
     uid = (cq.get("from") or {}).get("id")
     msg = cq.get("message") or {}
@@ -1722,20 +1681,24 @@ def handle_callback(cq):
         return
     try:
         if data.startswith("m:"):
-            idx = int(data[2:])
-            MODEL = MODELS[idx][0]
+            _, name, idx = data.split(":")
+            agent = AGENTS[name]
+            agent.model = agent.backend.models()[int(idx)][0]
             try:
-                with open(MODEL_FILE, "w", encoding="utf-8") as f:
-                    f.write(MODEL)
+                with open(agent.model_file, "w", encoding="utf-8") as f:
+                    f.write(agent.model)
             except Exception:
                 log.exception("could not persist model choice")
-            tg("answerCallbackQuery", callback_query_id=cq_id, text=f"Model: {MODEL}")
-            send_text(chat_id, f"🧠 Model set to `{MODEL}`.")
+            tg("answerCallbackQuery", callback_query_id=cq_id, text=f"Model: {agent.model_name()}")
+            send_text(chat_id, f"🧠 {agent.label} model set to `{agent.model_name()}`.")
+        elif data.startswith("ag:"):
+            tg("answerCallbackQuery", callback_query_id=cq_id)
+            switch_agent(chat_id, data[3:])
         elif data.startswith("sess:"):
-            ids = SESS_PICK.get(chat_id, [])
+            name, ids = SESS_PICK.get(chat_id, (None, []))
             idx = int(data[5:])
             if idx < len(ids):
-                switch_session(chat_id, ids[idx])
+                switch_session(AGENTS[name], chat_id, ids[idx])
             tg("answerCallbackQuery", callback_query_id=cq_id)
         elif data == "rc":
             tg("answerCallbackQuery", callback_query_id=cq_id)
@@ -1859,8 +1822,9 @@ def main():
     init_db()
     tg("setMyCommands", commands=[{"command": c, "description": d} for c, d in COMMANDS_META])
     log.info(
-        "bridge up: instance=%s workspace=%s model=%s allowed=%s quiet=%s",
-        INSTANCE_DIR, WORK_DIR, MODEL, sorted(ALLOWED) or "EMPTY(bootstrap)", TG_QUIET,
+        "bridge up: instance=%s workspace=%s default_agent=%s models=%s allowed=%s quiet=%s",
+        INSTANCE_DIR, WORK_DIR, DEFAULT_BACKEND,
+        {a.name: a.model_name() for a in AGENTS.values()}, sorted(ALLOWED) or "EMPTY(bootstrap)", TG_QUIET,
     )
 
     offset = None
