@@ -43,6 +43,7 @@ say "Building the binary (PyInstaller)"
     --hidden-import agent_bridge.va_watch \
     --hidden-import agent_bridge.cli \
     --hidden-import agent_bridge.envfile \
+    --hidden-import agent_bridge.backends \
     "$ROOT/packaging/entry.py"
 
 BINARY="$BUILD/dist/agent-bridge/agent-bridge"

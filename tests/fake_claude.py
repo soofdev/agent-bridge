@@ -36,6 +36,8 @@ def result(text):
 
 with open(os.path.join(DIR, "calls"), "a") as f:
     f.write(("resume" if RESUMING else "fresh") + "\n")
+with open(os.path.join(DIR, "va_agent"), "a") as f:
+    f.write(os.environ.get("VA_AGENT", "") + "\n")
 emit({"type": "system", "subtype": "init", "session_id": SID})
 
 if MODE == "ok":                # a plain successful turn

@@ -1,10 +1,13 @@
-# agent-bridge — Telegram ⇄ Claude Code
+# agent-bridge — Telegram ⇄ Claude Code (or OpenAI Codex)
 
 A pip-installable daemon that lets you talk to Claude Code from Telegram. Each
 message spawns one `claude -p` turn on the host with **full tool access**;
 continuity comes from `--resume <session_id>`. A `va-watch` CLI lets Claude
 schedule its own wake-ups (pid exit, file appears, timer) so background work
 actually gets reported back.
+
+It can drive the **OpenAI Codex CLI** as well, and you can switch between the
+two inside one chat — see [Claude and Codex](#claude-and-codex).
 
 Stdlib only — no dependencies. Runs as a **launchd LaunchAgent on macOS** or a
 **systemd user unit on Linux**; the same `agent-bridge` CLI manages both.
@@ -76,15 +79,16 @@ Restarting the daemon never kills an in-flight Claude turn
 | `/new` | Fresh session (old one stays reachable via `/sessions`) |
 | `/stop` `/cancel` | Abort the running turn and every process it started |
 | `/status` | Dashboard: units, detached sub-agents, watches, heartbeat — with stop/log buttons |
-| `/model` | Model picker (persists across restarts) |
+| `/agent` `/claude` `/codex` | Switch which agent answers in this chat; `/codex fix it` switches and sends |
+| `/model` | Model picker for the current agent (persists across restarts) |
 | `/context` | Context-window usage bar for the current session |
 | `/sessions` | Switch between the last 5 sessions |
 | `/summarize` | Recap the conversation |
 | `/hb_arm 20m 8h` | Mechanical heartbeat: status-check prompt every 20m for 8h |
 | `/hb` `/hb_freq` `/hb_message` `/hb_disarm` | Heartbeat controls |
-| `/reconnect` `/disconnect` | OAuth re-auth / logout |
+| `/reconnect` `/disconnect` | OAuth re-auth / logout (Claude only) |
 | `/restart` | Restart the daemon (the service manager respawns it) |
-| `/code_review` `/security_review` `/simplify` `/verify` `/run` `/review` `/schedule` `/loop` | Passed through to the matching Claude skill |
+| `/code_review` `/security_review` `/simplify` `/verify` `/run` `/review` `/schedule` `/loop` | Passed through to the matching Claude skill (Claude only) |
 
 ## How follow-ups work
 
@@ -96,13 +100,71 @@ watch:
 va-watch pid 12345 "the pytest run"     # wake when the pid exits
 va-watch file /tmp/build.done "build"   # wake when the file appears
 va-watch in 15 "check the deploy"       # wake after 15 minutes
+va-watch run "the build" -- make all    # start it detached + wake when it exits
 ```
+
+`va-watch run` starts the command in its own session, sends its output to
+`~/.agent-bridge/log/jobs/`, and registers the pid watch in one step. Codex
+needs it (see below); Claude can use either form.
 
 The bridge polls `watches.db` and re-invokes Claude with an
 `[automated wake]` prompt when a watch fires. Watches expire after 8h by
 default but **still fire** flagged as expired, so nothing is silently dropped.
 Files/images Claude wants to send you are tagged `[[send:/path]]` in its reply
 and uploaded to the chat.
+
+## Claude and Codex
+
+One bot can talk to both. Each chat has a current agent, and `/agent`,
+`/claude` or `/codex` switches it:
+
+```
+/codex                    switch this chat to Codex
+/claude fix the build     switch to Claude and send that message
+/agent                    picker showing both, with their models
+```
+
+Each agent keeps **its own conversation, session history and model** for the
+chat, so switching back resumes where that agent left off. They don't see each
+other's conversation — but they share the workspace, so files one writes are
+there for the other. The choice survives restarts.
+
+Set which agent a chat starts on in `~/.agent-bridge/.env`:
+
+```
+AGENT_BACKEND=claude     # or codex
+#CODEX_MODEL=            # empty = Codex's own configured default
+#CODEX_BIN=codex
+```
+
+For Codex, install its CLI and run `codex login` on the host first (or set
+`CODEX_API_KEY` in `.env`). Each turn runs
+`codex exec --json --dangerously-bypass-approvals-and-sandbox`, resumed with
+`codex exec resume <thread id>` — the same unattended, full-access model as
+Claude, so the same security warnings apply.
+
+How it behaves:
+
+- **One turn at a time per chat.** Switching while a turn is running lets that
+  turn finish on the old agent; your next message goes to the new one.
+- **Wake-ups go back to whoever set them.** A watch registered by Codex wakes
+  Codex even if the chat is on Claude by then; the reply is marked **Codex:**.
+- **`/model`, `/context`, `/sessions` and `/new`** act on the current agent only.
+- **Switching disarms the heartbeat**, since it is bound to one session.
+
+What differs on Codex:
+
+- **Background jobs** — Codex kills anything left in its process group when a
+  turn ends, so a plain `nohup … &` job dies. The bridge tells Codex to use
+  `va-watch run` instead, which survives.
+- **`/model`** lists the models from Codex's own cache, plus "Codex default".
+- **`/reconnect`, `/disconnect` and the skill commands** are Claude-only.
+- **Usage limits** are reported but not auto-resumed, and `SHOW_COST` has
+  nothing to show.
+
+State is kept apart per agent (`.sessions.codex.json`, `.model.codex`; Claude's
+files keep their original names), with the per-chat choice in `.agents.json`.
+Adding another agent CLI means adding a class to `agent_bridge/backends.py`.
 
 ## Safety nets
 
@@ -129,9 +191,9 @@ and uploaded to the chat.
 python3 -m unittest
 ```
 
-Stdlib `unittest`, no dependencies, about four seconds. The suite runs the real
-daemon code against a fake `claude` (`tests/fake_claude.py`) with Telegram
-stubbed out, in a throwaway `$HOME` and instance dir — it never touches
+Stdlib `unittest`, no dependencies, under ten seconds. The suite runs the real
+daemon code against a fake `claude` and a fake `codex` (`tests/fake_*.py`) with
+Telegram stubbed out, in a throwaway `$HOME` and instance dir — it never touches
 `~/.agent-bridge` or `~/.claude`.
 
 ## Building the installer
@@ -165,8 +227,10 @@ The installer puts the binary in `/usr/local/agent-bridge` with shims at
 | `~/.agent-bridge/workspace/` | Claude's cwd; incoming media in `workspace/inbox/` |
 | `~/.agent-bridge/watches.db` | Watches + heartbeats (SQLite) |
 | `~/.agent-bridge/log/bridge.log` | Daemon log (macOS; Linux uses journald) |
-| `~/.agent-bridge/log/audit.log` | Prompts sent to Claude + turn outcomes (chmod 600) |
-| `~/.agent-bridge/.sessions.json` `.sessions_history.json` `.model` | Session state, model choice |
+| `~/.agent-bridge/log/audit.log` | Prompts sent to the agent + turn outcomes (chmod 600) |
+| `~/.agent-bridge/log/jobs/` | Output of jobs started with `va-watch run` |
+| `~/.agent-bridge/.sessions.json` `.sessions_history.json` `.model` | Claude session state, model choice (`*.codex*` for Codex) |
+| `~/.agent-bridge/.agents.json` | Which agent each chat is on |
 | `~/Library/LaunchAgents/com.agent-bridge.plist` | macOS service |
 | `~/.config/systemd/user/agent-bridge.service` | Linux service |
 

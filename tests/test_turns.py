@@ -63,15 +63,15 @@ class CrashTests(BridgeTestCase):
         # So the user can ask what state things were left in.
         self.run_turn("crash_acted")
 
-        self.assertEqual(bot.sessions[str(CHAT)], "sid-new")
+        self.assertEqual(self.agent.sessions[str(CHAT)], "sid-new")
 
     def test_stale_session_is_retried_fresh_when_nothing_ran(self):
         self.run_turn("crash_stale", session="sid-gone")
 
         self.assertEqual(self.invocations(), ["resume", "fresh"])
         self.assertIn("fresh ok", self.sent())
-        self.assertEqual(bot.sessions[str(CHAT)], "sid-new")
-        self.assertIn("sid-gone", bot.session_history[str(CHAT)])
+        self.assertEqual(self.agent.sessions[str(CHAT)], "sid-new")
+        self.assertIn("sid-gone", self.agent.history[str(CHAT)])
 
     def test_crash_with_no_session_and_nothing_run_is_reported(self):
         self.run_turn("crash_early")
