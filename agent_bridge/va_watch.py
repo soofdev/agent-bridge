@@ -2,18 +2,23 @@
 """
 va-watch — register wake-ups with the Telegram⇄Claude bridge.
 
-The bridge injects VA_CHAT_ID and VA_INSTANCE_DIR into every claude turn; this
-tool writes rows into <instance>/watches.db that the bridge's poll loop fires.
+The bridge injects VA_CHAT_ID, VA_AGENT and VA_INSTANCE_DIR into every agent
+turn; this tool writes rows into <instance>/watches.db that the bridge's poll
+loop fires, waking the agent that registered them.
 
   va-watch pid <pid> "<note>" [expire_hours]    wake when that pid exits
   va-watch file <path> "<note>" [expire_hours]  wake when that file appears
   va-watch in <minutes> "<note>"                wake after a delay
+  va-watch run "<note>" -- <command> [args...]  start a job detached, log its
+                                                output, wake when it exits
   va-watch list                                 last 20 watches
 """
 
 import os
 import sqlite3
+import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime
 
@@ -48,8 +53,12 @@ def main(argv):
              fire_at REAL,
              expires_at REAL,
              status TEXT DEFAULT 'pending',
-             fired_at REAL)"""
+             fired_at REAL,
+             agent TEXT)"""
     )
+    # Databases from before per-chat agent switching lack the column.
+    if "agent" not in [r[1] for r in conn.execute("PRAGMA table_info(watches)")]:
+        conn.execute("ALTER TABLE watches ADD COLUMN agent TEXT")
 
     if cmd == "list":
         rows = conn.execute(
@@ -77,6 +86,15 @@ def main(argv):
 
     now = time.time()
 
+    def add(kind, target, note, fire_at, expires_at):
+        conn.execute(
+            "INSERT INTO watches(chat_id, kind, target, note, created_at, fire_at,"
+            " expires_at, status, agent) VALUES(?,?,?,?,?,?,?, 'pending', ?)",
+            (int(chat_id), kind, target, note, now, fire_at, expires_at,
+             os.environ.get("VA_AGENT") or None),
+        )
+        conn.commit()
+
     if cmd == "pid":
         if len(args) < 2:
             die('usage: va-watch pid <pid> "<note>" [expire_hours]')
@@ -99,12 +117,7 @@ def main(argv):
             )
         note = args[1]
         expire_h = float(args[2]) if len(args) > 2 else DEFAULT_EXPIRE_H
-        conn.execute(
-            "INSERT INTO watches(chat_id, kind, target, note, created_at, fire_at,"
-            " expires_at, status) VALUES(?,?,?,?,?,NULL,?, 'pending')",
-            (int(chat_id), "pid", str(pid), note, now, now + expire_h * 3600),
-        )
-        conn.commit()
+        add("pid", str(pid), note, None, now + expire_h * 3600)
         print(f"watching pid {pid} — you'll be woken when it exits (expires in {expire_h:g}h).")
 
     elif cmd == "file":
@@ -119,12 +132,7 @@ def main(argv):
             )
         note = args[1]
         expire_h = float(args[2]) if len(args) > 2 else DEFAULT_EXPIRE_H
-        conn.execute(
-            "INSERT INTO watches(chat_id, kind, target, note, created_at, fire_at,"
-            " expires_at, status) VALUES(?,?,?,?,?,NULL,?, 'pending')",
-            (int(chat_id), "file", path, note, now, now + expire_h * 3600),
-        )
-        conn.commit()
+        add("file", path, note, None, now + expire_h * 3600)
         print(f"watching for {path} — you'll be woken when it appears (expires in {expire_h:g}h).")
 
     elif cmd == "in":
@@ -138,20 +146,48 @@ def main(argv):
             die("minutes must be > 0")
         note = args[1]
         fire_at = now + minutes * 60
-        conn.execute(
-            "INSERT INTO watches(chat_id, kind, target, note, created_at, fire_at,"
-            " expires_at, status) VALUES(?,?,?,?,?,?,?, 'pending')",
-            (int(chat_id), "at", "", note, now, fire_at,
-             fire_at + DEFAULT_EXPIRE_H * 3600),
-        )
-        conn.commit()
+        add("at", "", note, fire_at, fire_at + DEFAULT_EXPIRE_H * 3600)
         print(
             f"wake-up scheduled for "
             f"{datetime.fromtimestamp(fire_at).strftime('%H:%M:%S')} ({minutes:g} min)."
         )
 
+    elif cmd == "run":
+        usage = 'usage: va-watch run "<note>" -- <command> [args...]'
+        if len(args) < 2:
+            die(usage)
+        note, command = args[0], args[1:]
+        if command[0] == "--":
+            command = command[1:]
+        if not command:
+            die(usage)
+        # A single argument is a shell line; several are an exact argv.
+        argv = ["/bin/sh", "-c", command[0]] if len(command) == 1 else command
+        log_dir = os.path.join(instance_dir, "log", "jobs")
+        os.makedirs(log_dir, exist_ok=True)
+        fd, log_path = tempfile.mkstemp(
+            prefix=time.strftime("%Y%m%d-%H%M%S-"), suffix=".log", dir=log_dir)
+        try:
+            # Its own session, so it outlives the agent turn that started it —
+            # some agents kill everything left in their process group.
+            job = subprocess.Popen(
+                argv, stdin=subprocess.DEVNULL, stdout=fd, stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        except OSError as e:
+            os.close(fd)
+            os.unlink(log_path)
+            die(f"could not start {argv[0]!r}: {e}")
+        os.close(fd)
+        add("pid", str(job.pid), note, None, now + DEFAULT_EXPIRE_H * 3600)
+        print(
+            f"started pid {job.pid} detached — output goes to {log_path}\n"
+            f"you'll be woken when it exits (expires in {DEFAULT_EXPIRE_H:g}h). "
+            "Do not wait for it; end your turn."
+        )
+
     else:
-        die(f"unknown command '{cmd}'. Commands: pid, file, in, list")
+        die(f"unknown command '{cmd}'. Commands: pid, file, in, run, list")
     return 0
 
 
